@@ -154,8 +154,14 @@ __name(parseMapReceipts, "parseMapReceipts");
 function validateMapReceipts(installments, path, expectedRoute) {
   const errors = [];
   const candidateIds = new Set();
+  const movements = new Set();
   installments.forEach((installment, index) => {
     const itemPath = `${path}[${index}]`;
+    const key = movementKey(installment.movement);
+    if (movements.has(key)) {
+      errors.push(error("duplicate_installment_movement", `${itemPath}.movement`, "Each installment must have its own distinct causal movement."));
+    }
+    movements.add(key);
     const construction = installment.construction_receipt;
     const capacity = installment.route_capacity_receipt;
     const candidateId = construction?.candidate_id;
@@ -182,6 +188,71 @@ function buildMapEvidenceReceipt(installments) {
   };
 }
 __name(buildMapEvidenceReceipt, "buildMapEvidenceReceipt");
+// A movement is a causal mini-story, not a prescribed act template. Labels
+// are optional presentation: when supplied they must contain distinct prose.
+// Structural compiler checks do not replace independent narrative evaluation.
+const MOVEMENT_CONTRACT = "flexible_causal_v1";
+const COMPILER_VERSION = "1.3.8";
+const MAP_VALIDATOR_VERSION = 4;
+const movementKey = value => value.normalize("NFKC").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
+function movementText(value) {
+  const key = movementKey(value);
+  // Refuse empty punctuation and unfinished outline/placeholders, but do not
+  // mandate any act names, word quota, or specific causal connectives.
+  return key.split(/\s+/).length >= 2 && !/^(?:tbd|todo|to be determined|to be developed|placeholder|insert (?:text|movement|event) here|what happens|what gets in the way|what s the consequence|what is left unresolved|act [ivxlcdm\d]+|movement \d+|turn \d+)$/.test(key);
+}
+function validateInstallmentMovement(movement, path) {
+  const blocks = [];
+  const labels = new Set();
+  let current = { label: null, lines: [] };
+  // Accept the historical plain, bold and Markdown labels as well as any
+  // descriptive short heading. Unlabelled paragraphs need no special syntax.
+  const colonHeading = /^(?:[-*]\s+)?(?:\*\*)?([\p{L}\p{N}][\p{L}\p{N} .,'’&\/()_–—-]{0,48}?)(?:\*\*)?\s*:\s*(?:\*\*)?\s*(.*)$/u;
+  const bareHeading = /^(?:\*\*)?(Opening|Closing|(?:Act|Movement|Turn|Sequence|Part|Phase)\s+[IVXLCDM\d]+)(?:\*\*)?$/i;
+  for (const raw of movement.split(/\r?\n/)) {
+    const line = raw.trim();
+    const marked = /^#{1,6}\s+/.test(line);
+    const plain = line.replace(/^#{1,6}\s+/, "");
+    const colon = colonHeading.exec(plain);
+    const bare = bareHeading.exec(plain);
+    const header = colon ? { label: colon[1], body: colon[2] } : marked ? { label: plain, body: "" } : bare ? { label: bare[1], body: "" } : null;
+    if (!header) {
+      current.lines.push(line);
+      continue;
+    }
+    if (current.label !== null || current.lines.join("\n").trim()) blocks.push(current);
+    const key = movementKey(header.label);
+    if (!key || labels.has(key)) {
+      return [error("invalid_minibook_movements", path, "Explicit movement headings must be distinct; use only labels that serve this installment.")];
+    }
+    labels.add(key);
+    current = { label: header.label, lines: [header.body] };
+  }
+  if (current.label !== null || current.lines.join("\n").trim()) blocks.push(current);
+  const texts = blocks.map(block => block.lines.join("\n").trim());
+  if (!texts.length || texts.some(text => !movementText(text))) {
+    return [error("invalid_minibook_movements", path, "Every supplied movement section must contain substantive, non-placeholder story content.")];
+  }
+  const keys = texts.map(movementKey);
+  if (new Set(keys).size !== keys.length) {
+    return [error("invalid_minibook_movements", path, "Movement sections must describe distinct story developments.")];
+  }
+  if (texts.length >= 2) return [];
+  // If unlabelled (or one heading), detect multiple substantive clauses using
+  // ordinary prose boundaries, not act counting or required causal words.
+  // This excludes a lone abbreviated event and repeated boilerplate while
+  // allowing compact, complex sentences or rich natural paragraphs.
+  const clauses = texts[0].split(/\r?\n+|[;.!?]\s+|,\s+|\s+[—–]\s+|\s+(?=(?:but|because|so|while|until|yet|then|therefore|however|forcing|leaving|as a result)\b)/i)
+    .map(text => text.trim()).filter(movementText).map(movementKey);
+  if (new Set(clauses).size !== clauses.length) {
+    return [error("invalid_minibook_movements", path, "The movement repeats the same story development instead of advancing it.")];
+  }
+  if (clauses.length < 2) {
+    return [error("missing_minibook_structure", path, "Provide a substantive causal movement with linked developments, obstruction and consequence; use natural narrative or any suitable labelled sequence, without a prescribed act pattern.")];
+  }
+  return [];
+}
+
 function parseInstallment(input, path) {
   const errors = [];
   if (!isRecord(input)) {
@@ -203,20 +274,7 @@ function parseInstallment(input, path) {
       errors.push(error("missing_required_field", `${path}.${key}`, `${key} is required.`));
     }
   }
-  // Mini-book structure is mandatory for every newly compiled map installment.
-  if (nonEmpty(input.movement)) {
-    const movement = input.movement.trim();
-    const labels = [...movement.matchAll(/(?:^|\n)\s*(?:\*\*)?(Opening|Act I|Act II|Act III)(?:\*\*)?\s*:\s*(?:\*\*)?/gi)];
-    const expected = ["opening", "act i", "act ii", "act iii"];
-    if (labels.length !== 4 || labels.some((label, i) => label[1].toLowerCase() !== expected[i]) || movement.slice(0, labels[0]?.index ?? 0).trim()) {
-      errors.push(error("missing_minibook_structure", `${path}.movement`, "Provide Opening:, Act I:, Act II:, Act III: in order on separate lines; keep the continuation hook in continuation_hook."));
-    } else {
-      const sections = labels.map((label, i) => movement.slice(label.index + label[0].length, labels[i+1]?.index ?? movement.length).trim());
-      if (sections.some(section => !section) || new Set(sections.map(section => section.toLowerCase())).size !== 4) {
-        errors.push(error("invalid_minibook_movements", `${path}.movement`, "All four mini-book movements must be nonempty and distinct."));
-      }
-    }
-  }
+  if (nonEmpty(input.movement)) errors.push(...validateInstallmentMovement(input.movement.trim(), `${path}.movement`));
   if (!Number.isInteger(input.number) || Number(input.number) < 1) {
     errors.push(error("invalid_installment_number", `${path}.number`, "Installment number must be a positive integer."));
   }
@@ -247,6 +305,14 @@ function parseInstallment(input, path) {
   }
   const mapReceipts = parseMapReceipts(input, path);
   errors.push(...mapReceipts.errors);
+  if (input.chapter_count !== void 0) {
+    const route = String(input.route_capacity_receipt?.target_installment_route ?? "").trim().toLowerCase();
+    if (!Number.isSafeInteger(input.chapter_count) || input.chapter_count < 1) {
+      errors.push(error("invalid_chapter_count", `${path}.chapter_count`, "chapter_count must be a positive integer when present."));
+    } else if (!(route === "chaptered installment" && input.chapter_count <= 6 || route === "long installment" && input.chapter_count > 6)) {
+      errors.push(error("chapter_count_route_mismatch", `${path}.chapter_count`, "Chaptered Installment supports 1–6 chapters and Long Installment supports more than 6; other routes must omit chapter_count."));
+    }
+  }
   if (input.next_sibling_start_state !== void 0 && !nonEmpty(input.next_sibling_start_state)) {
     errors.push(error("invalid_next_sibling_start_state", `${path}.next_sibling_start_state`, "next_sibling_start_state must be a non-empty string when present."));
   }
@@ -305,6 +371,7 @@ function parseInstallment(input, path) {
     construction_receipt: mapReceipts.value?.construction_receipt,
     route_capacity_receipt: mapReceipts.value?.route_capacity_receipt
   };
+  if (input.chapter_count !== void 0) value.chapter_count = input.chapter_count;
   if (nonEmpty(input.title)) {
     value.title = String(input.title).trim();
   }
@@ -901,7 +968,9 @@ var seasonMapPlan = {
       act_count: payload.acts.length,
       installment_count: payload.installment_count,
       renderer_version: 1,
-      validator_version: 3,
+      validator_version: MAP_VALIDATOR_VERSION,
+      movement_contract: MOVEMENT_CONTRACT,
+      chapter_count_supported: true,
       pov_record_count: payload.pov_utilization.length,
       required_pov_count: payload.pov_utilization.filter((item) => item.required_this_season).length,
       map_evidence_receipt: buildMapEvidenceReceipt(flattenInstallments(payload.acts))
@@ -1085,7 +1154,9 @@ var serialMapPlan = {
       horizon_count: payload.horizon_count,
       engine_count: payload.active_engines.length,
       renderer_version: 1,
-      validator_version: 2,
+      validator_version: MAP_VALIDATOR_VERSION,
+      movement_contract: MOVEMENT_CONTRACT,
+      chapter_count_supported: true,
       map_evidence_receipt: buildMapEvidenceReceipt(payload.installments)
     };
   }
@@ -1250,7 +1321,7 @@ function compile(input) {
       output_plan_version: plan.version,
       normalized_payload: normalized,
       rendered_markdown: rendered,
-      receipt: { ...plan.buildReceipt(normalized, input.render_mode), compiler_version: "1.3.7" }
+      receipt: { ...plan.buildReceipt(normalized, input.render_mode), compiler_version: COMPILER_VERSION }
     }
   };
 }
@@ -1274,7 +1345,10 @@ var index_default = {
       return jsonResponse({
         ok: true,
         service: "story-architect-planning-compiler",
-        version: "1.3.7"
+        version: COMPILER_VERSION,
+        validator_version: MAP_VALIDATOR_VERSION,
+        movement_contract: MOVEMENT_CONTRACT,
+        chapter_count_supported: true
       });
     }
     if (url.pathname !== "/compile") {
