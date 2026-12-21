@@ -135,7 +135,7 @@ for(const plan of ["season_map","serial_map","serial_with_season_map"]) {
    p.render_mode=mode;
    const r=await compile(p);assert.equal(r.status,200,JSON.stringify(r.body.errors));
    assert.equal(r.body.output_plan_version,1);
-   assert.equal(r.body.receipt.compiler_version,"1.3.8");
+   assert.equal(r.body.receipt.compiler_version,"1.3.9");
    assert.equal(r.body.receipt.validator_version,4);
    assert.equal(r.body.receipt.movement_contract,"flexible_causal_v1");
    assert.equal(r.body.receipt.chapter_count_supported,true);
@@ -230,7 +230,7 @@ test("26 chaptered installments retain individual causal movements, capacity rec
 test("health advertises compiler capability and unchanged plan contract",async()=>{
  const health=await compiler.fetch(new Request("https://internal/health"));
  assert.equal(health.status,200);
- assert.deepEqual(await health.json(),{ok:true,service:"story-architect-planning-compiler",version:"1.3.8",validator_version:4,movement_contract:"flexible_causal_v1",chapter_count_supported:true});
+ assert.deepEqual(await health.json(),{ok:true,service:"story-architect-planning-compiler",version:"1.3.9",validator_version:4,movement_contract:"flexible_causal_v1",chapter_count_supported:true,movement_group_contract_supported:"causal_3_5_7_v1"});
 });
 
 
@@ -243,4 +243,52 @@ test("legacy labelled plan 1 normalized payload and rendered Markdown remain byt
   assert.equal(createHash("sha256").update(r.body.rendered_markdown).digest("hex"),expected[mode]);
   assert.equal(createHash("sha256").update(JSON.stringify(r.body.normalized_payload)).digest("hex"),"fedc45ec7db3c063da8ee9a4cd91a74a80a4438258e09be28d9d02e91dd96b96");
  }
+});
+
+function adaptiveSeason(groupCount,count=26,lock=null,contract=true){
+ const p=request("Chaptered Installment"),payload=p.canonical_payload,base=structuredClone(payload.acts[0].installments[0]),template=structuredClone(payload.acts[0]);
+ payload.installment_count=count;if(contract)payload.movement_group_contract="causal_3_5_7_v1";if(lock!==null)payload.locked_movement_count=lock;
+ // Purposely uneven natural partitions; no arithmetic equal-size requirement.
+ let next=1;payload.acts=Array.from({length:groupCount},(_,i)=>{
+  const a={...structuredClone(template),number:i+1,title:"Causal movement "+(i+1),entry_pressure:"Inherited pressure "+(i+1),exit_pressure:"Changed situation "+(i+1),start_installment:next,installments:[]};
+  const end=i===groupCount-1?count:next+(i%2);
+  for(;next<=end;next++){
+   const u=structuredClone(base);u.number=next;u.movement=`Mara confronts the witness to grave ${next}. An unexpected claim forces her to choose whether to trust the caretaker or escort a witness into danger. The surviving record alters what Mara can prove about grave ${next}.`;u.entry_pressure="Inherited grave question "+next;u.exit_pressure="Changed grave question "+next;u.construction_receipt.candidate_id=u.route_capacity_receipt.candidate_id="grave-"+next;u.chapter_count=1+(next%6);a.installments.push(u);
+  }
+  a.end_installment=end;return a;
+ });return p;
+}
+test("explicit fresh causal groups allow uneven 3, 5 and 7 movements on the same 26-installment map, preserve exact route/count",async()=>{
+ for(const n of [3,5,7]){
+  const p=adaptiveSeason(n);
+  for(const mode of ["normal","diagnostic"]){
+   p.render_mode=mode;const r=await compile(p);assert.equal(r.status,200,JSON.stringify(r.body.errors));
+   assert.equal(r.body.normalized_payload.acts.length,n);assert.equal(r.body.normalized_payload.movement_group_contract,"causal_3_5_7_v1");
+   assert.equal(r.body.receipt.movement_group_contract_supported,"causal_3_5_7_v1");assert.equal(r.body.receipt.movement_group_contract,"causal_3_5_7_v1");
+   assert.equal(r.body.receipt.act_count,n);assert.deepEqual(installmentsOf(r.body.normalized_payload).map(x=>x.number),Array.from({length:26},(_,i)=>i+1));
+   assert.equal(r.body.receipt.map_evidence_receipt.construction_receipt_count,26);assert.equal(r.body.receipt.map_evidence_receipt.route_capacity_receipt_count,26);
+  }
+ }
+});
+test("explicit causal group author count lock, malformed policy, unsupported count and old count-derived validation fail closed",async()=>{
+ for(const n of [3,5,7]){const r=await compile(adaptiveSeason(n,26,n));assert.equal(r.status,200,JSON.stringify(r.body.errors));assert.equal(r.body.normalized_payload.locked_movement_count,n);assert.equal(r.body.receipt.locked_movement_count,n);}
+ const invalid=[
+  [adaptiveSeason(3,26,5),"wrong_act_count"],
+  [adaptiveSeason(4),"wrong_movement_group_count"],
+  [adaptiveSeason(3,26,7,false),"invalid_locked_movement_count"],
+  [adaptiveSeason(3,26,4),"invalid_locked_movement_count"],
+  [adaptiveSeason(3,26,"3"),"invalid_locked_movement_count"],
+  [adaptiveSeason(3,26,null,false),"wrong_act_count"],
+ ];
+ const bad=adaptiveSeason(3);bad.canonical_payload.movement_group_contract="invented";invalid.push([bad,"invalid_movement_group_contract"]);
+ for(const [p,code] of invalid){const r=await compile(p);assert.equal(r.status,422,JSON.stringify(r.body));assert.ok(r.body.errors.some(e=>e.code===code),JSON.stringify(r.body.errors));}
+});
+test("fresh flexible groups preserve old hard range, coverage, pressure and receipt checks",async()=>{
+ const cases=[
+  [p=>{p.acts[1].start_installment++;},"act_range_gap_or_overlap"],
+  [p=>{p.acts[1].installments=[];},"empty_movement_group"],
+  [p=>{p.acts[0].exit_pressure=p.acts[0].entry_pressure;},"unchanged_act_pressure"],
+  [p=>{p.acts[2].installments[0].construction_receipt=null;},"missing_construction_receipt"],
+ ];
+ for(const [mutate,code] of cases){const p=adaptiveSeason(3);mutate(p.canonical_payload);const r=await compile(p);assert.equal(r.status,422,JSON.stringify(r.body));assert.ok(r.body.errors.some(e=>e.code===code),JSON.stringify(r.body.errors));}
 });

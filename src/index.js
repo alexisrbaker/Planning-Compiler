@@ -192,7 +192,8 @@ __name(buildMapEvidenceReceipt, "buildMapEvidenceReceipt");
 // are optional presentation: when supplied they must contain distinct prose.
 // Structural compiler checks do not replace independent narrative evaluation.
 const MOVEMENT_CONTRACT = "flexible_causal_v1";
-const COMPILER_VERSION = "1.3.8";
+const COMPILER_VERSION = "1.3.9";
+const MOVEMENT_GROUP_CONTRACT = "causal_3_5_7_v1";
 const MAP_VALIDATOR_VERSION = 4;
 const movementKey = value => value.normalize("NFKC").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
 function movementText(value) {
@@ -660,6 +661,10 @@ var seasonMapPlan = {
     if (input.status !== "draft") errors.push(error("invalid_status", "status", "Season Map status must be draft.", "draft", input.status));
     if (!stringArray(input.season_locks)) errors.push(error("invalid_string_array", "season_locks", "season_locks must be an array of strings."));
     if (!stringArray(input.continuity_handoff)) errors.push(error("invalid_string_array", "continuity_handoff", "continuity_handoff must be an array of strings."));
+    const groupContractPresent = Object.hasOwn(input,"movement_group_contract");
+    const groupLockPresent = Object.hasOwn(input,"locked_movement_count");
+    if (groupContractPresent && input.movement_group_contract !== MOVEMENT_GROUP_CONTRACT) errors.push(error("invalid_movement_group_contract","movement_group_contract","Unknown explicit season movement-group contract.",MOVEMENT_GROUP_CONTRACT,input.movement_group_contract));
+    if (groupLockPresent && (!groupContractPresent || ![3,5,7].includes(input.locked_movement_count) || input.locked_movement_count > input.installment_count)) errors.push(error("invalid_locked_movement_count","locked_movement_count","Explicit locked movement count requires the causal movement-group contract and must be 3, 5 or 7 nonempty groups within the locked installment count."));
     const acts = [];
     if (!Array.isArray(input.acts)) {
       errors.push(error("invalid_acts", "acts", "acts must be an array."));
@@ -682,6 +687,8 @@ var seasonMapPlan = {
         title: String(input.title).trim(),
         status: "draft",
         installment_count: Number(input.installment_count),
+        ...(groupContractPresent ? {movement_group_contract: MOVEMENT_GROUP_CONTRACT} : {}),
+        ...(groupLockPresent ? {locked_movement_count: input.locked_movement_count} : {}),
         target_installment_route: String(input.target_installment_route).trim(),
         start_condition: String(input.start_condition).trim(),
         end_condition: String(input.end_condition).trim(),
@@ -723,10 +730,15 @@ var seasonMapPlan = {
   },
   validate(payload) {
     const errors = [];
-    const expectedActs = requiredActCount(payload.installment_count);
-    if (payload.acts.length !== expectedActs) {
-      errors.push(error("wrong_act_count", "acts", `A ${payload.installment_count}-installment season requires ${expectedActs} acts.`, expectedActs, payload.acts.length));
+    const flexibleGroups = payload.movement_group_contract === MOVEMENT_GROUP_CONTRACT;
+    const allowedGroups = [3,5,7].filter(n=>n<=payload.installment_count);
+    const expectedActs = flexibleGroups ? payload.locked_movement_count : requiredActCount(payload.installment_count);
+    if (flexibleGroups && expectedActs == null && !allowedGroups.includes(payload.acts.length)) {
+      errors.push(error("wrong_movement_group_count","acts","Choose 3, 5 or 7 causally coherent nonempty groups within the exact installment count.",allowedGroups,payload.acts.length));
+    } else if (expectedActs != null && payload.acts.length !== expectedActs) {
+      errors.push(error("wrong_act_count", "acts", flexibleGroups ? "Preserve the explicitly locked movement-group count." : `A ${payload.installment_count}-installment season requires ${expectedActs} acts.`, expectedActs, payload.acts.length));
     }
+    if(flexibleGroups && payload.acts.some(a=>!a.installments.length)) errors.push(error("empty_movement_group","acts","Every causal movement group must contain at least one complete installment."));
     payload.acts.forEach((act, index) => {
       const expectedNumber = index + 1;
       if (act.number !== expectedNumber) {
@@ -966,6 +978,8 @@ var seasonMapPlan = {
       output_plan_version: this.version,
       render_mode: mode,
       act_count: payload.acts.length,
+      movement_group_contract_supported: MOVEMENT_GROUP_CONTRACT,
+      ...(payload.movement_group_contract === MOVEMENT_GROUP_CONTRACT ? {movement_group_contract: MOVEMENT_GROUP_CONTRACT, ...(payload.locked_movement_count == null ? {} : {locked_movement_count:payload.locked_movement_count})} : {}),
       installment_count: payload.installment_count,
       renderer_version: 1,
       validator_version: MAP_VALIDATOR_VERSION,
@@ -1348,7 +1362,8 @@ var index_default = {
         version: COMPILER_VERSION,
         validator_version: MAP_VALIDATOR_VERSION,
         movement_contract: MOVEMENT_CONTRACT,
-        chapter_count_supported: true
+        chapter_count_supported: true,
+        movement_group_contract_supported: MOVEMENT_GROUP_CONTRACT
       });
     }
     if (url.pathname !== "/compile") {
