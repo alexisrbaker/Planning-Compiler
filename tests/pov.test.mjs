@@ -135,7 +135,7 @@ for(const plan of ["season_map","serial_map","serial_with_season_map"]) {
    p.render_mode=mode;
    const r=await compile(p);assert.equal(r.status,200,JSON.stringify(r.body.errors));
    assert.equal(r.body.output_plan_version,1);
-   assert.equal(r.body.receipt.compiler_version,"1.3.9");
+   assert.equal(r.body.receipt.compiler_version,"1.3.10");
    assert.equal(r.body.receipt.validator_version,4);
    assert.equal(r.body.receipt.movement_contract,"flexible_causal_v1");
    assert.equal(r.body.receipt.chapter_count_supported,true);
@@ -230,7 +230,7 @@ test("26 chaptered installments retain individual causal movements, capacity rec
 test("health advertises compiler capability and unchanged plan contract",async()=>{
  const health=await compiler.fetch(new Request("https://internal/health"));
  assert.equal(health.status,200);
- assert.deepEqual(await health.json(),{ok:true,service:"story-architect-planning-compiler",version:"1.3.9",validator_version:4,movement_contract:"flexible_causal_v1",chapter_count_supported:true,movement_group_contract_supported:"causal_3_5_7_v1"});
+ assert.deepEqual(await health.json(),{ok:true,service:"story-architect-planning-compiler",version:"1.3.10",validator_version:4,movement_contract:"flexible_causal_v1",chapter_count_supported:true,map_capacity_contract_supported:"map_installment_dramatic_scope_v2",movement_group_contract_supported:"causal_3_5_7_v1"});
 });
 
 
@@ -291,4 +291,21 @@ test("fresh flexible groups preserve old hard range, coverage, pressure and rece
   [p=>{p.acts[2].installments[0].construction_receipt=null;},"missing_construction_receipt"],
  ];
  for(const [mutate,code] of cases){const p=adaptiveSeason(3);mutate(p.canonical_payload);const r=await compile(p);assert.equal(r.status,422,JSON.stringify(r.body));assert.ok(r.body.errors.some(e=>e.code===code),JSON.stringify(r.body.errors));}
+});
+test("marked count-free capacity contract is retained across every map route, rejects downstream structure",async()=>{
+ for(const plan of ["season_map","serial_map","serial_with_season_map"]){
+  for(const route of ["Chaptered Installment","Long Installment"]){
+   const p=asMap(plan,route);p.canonical_payload.map_capacity_contract="map_installment_dramatic_scope_v2";
+   const units=p.canonical_payload.installments??p.canonical_payload.acts.flatMap(a=>a.installments);
+   for(const u of units){u.route_capacity_receipt.version=2;u.route_capacity_receipt.substantive_turns=u.route_capacity_receipt.substantive_turns.slice(0,1);u.route_capacity_receipt.interacting_threads=[];u.route_capacity_receipt.opening_directions=[];}
+   const r=await compile(p);assert.equal(r.status,200,JSON.stringify(r.body.errors));assert.equal(r.body.receipt.map_capacity_contract,"map_installment_dramatic_scope_v2");assert.equal(r.body.receipt.chapter_count_authority,"downstream_only");assert.equal(r.body.normalized_payload.map_capacity_contract,p.canonical_payload.map_capacity_contract);
+   units[0].chapter_count=6;const bad=await compile(p);assert.equal(bad.status,422);assert.equal(bad.body.errors[0].code,"map_downstream_scope_forbidden");
+  }
+ }
+});
+test("count-free route-capacity receipt cannot be inferred or detached from signed map scope",async()=>{
+ const p=asMap("season_map");p.canonical_payload.acts[0].installments[0].route_capacity_receipt.version=2;
+ assert.equal((await compile(p)).body.errors[0].code,"map_capacity_receipt_contract_mismatch");
+ p.canonical_payload.map_capacity_contract="map_installment_dramatic_scope_v2";
+ assert.equal((await compile(p)).body.errors[0].code,"map_capacity_receipt_contract_mismatch");
 });

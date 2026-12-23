@@ -104,15 +104,16 @@ function parseMapReceipts(input, path) {
   }
   if (isRecord(capacity)) {
     if (!nonEmpty(capacity.candidate_id)) errors.push(error("missing_candidate_id", `${capacityPath}.candidate_id`, "route_capacity_receipt.candidate_id must bind the evidence to this candidate."));
-    if (capacity.version !== 1) errors.push(error("unsupported_route_capacity_receipt_version", `${capacityPath}.version`, "route_capacity_receipt.version must be 1.", 1, capacity.version));
+    if (![1,2].includes(capacity.version)) errors.push(error("unsupported_route_capacity_receipt_version", `${capacityPath}.version`, "route_capacity_receipt.version must be 1 or 2.", "1 or 2", capacity.version));
     if (!nonEmpty(capacity.target_installment_route)) errors.push(error("missing_capacity_route", `${capacityPath}.target_installment_route`, "The receipt must name the approved target installment route."));
     for (const key of ["route_scale_basis", "choice_altering_consequence"]) {
       if (!nonEmpty(capacity[key])) errors.push(error("missing_route_capacity_evidence", `${capacityPath}.${key}`, `${key} must explain the route-scale narrative capacity.`));
     }
     for (const key of ["substantive_turns", "interacting_threads", "opening_directions"]) {
-      if (!stringArray(capacity[key]) || capacity[key].length < 2 || capacity[key].some(item => !item.trim())) {
-        errors.push(error("insufficient_route_capacity_evidence", `${capacityPath}.${key}`, `${key} must contain at least two distinct concrete evidence items.`, "at least 2 non-empty strings", capacity[key]));
-      } else if (new Set(capacity[key].map(item => item.trim().toLowerCase())).size < 2) {
+      const minimum=capacity.version===2?(key==="substantive_turns"?1:0):2;
+      if (!stringArray(capacity[key]) || capacity[key].length < minimum || capacity[key].some(item => !item.trim())) {
+        errors.push(error("insufficient_route_capacity_evidence", `${capacityPath}.${key}`, capacity.version===2?`${key} must contain only actual distinct concrete evidence; do not pad the list.`:`${key} must contain at least two distinct concrete evidence items.`, capacity.version===2?`at least ${minimum} non-empty strings`:"at least 2 non-empty strings", capacity[key]));
+      } else if (capacity.version===2?new Set(capacity[key].map(item=>item.trim().toLowerCase())).size!==capacity[key].length:new Set(capacity[key].map(item => item.trim().toLowerCase())).size < 2) {
         errors.push(error("duplicate_route_capacity_evidence", `${capacityPath}.${key}`, `${key} must contain distinct evidence items.`));
       }
     }
@@ -137,7 +138,7 @@ function parseMapReceipts(input, path) {
         this_is_the_story_where: construction.this_is_the_story_where.trim()
       },
       route_capacity_receipt: {
-        version: 1,
+        version: capacity.version,
         candidate_id: capacity.candidate_id.trim(),
         target_installment_route: capacity.target_installment_route.trim(),
         route_scale_basis: capacity.route_scale_basis.trim(),
@@ -192,7 +193,8 @@ __name(buildMapEvidenceReceipt, "buildMapEvidenceReceipt");
 // are optional presentation: when supplied they must contain distinct prose.
 // Structural compiler checks do not replace independent narrative evaluation.
 const MOVEMENT_CONTRACT = "flexible_causal_v1";
-const COMPILER_VERSION = "1.3.9";
+const COMPILER_VERSION = "1.3.10";
+const MAP_CAPACITY_CONTRACT = "map_installment_dramatic_scope_v2";
 const MOVEMENT_GROUP_CONTRACT = "causal_3_5_7_v1";
 const MAP_VALIDATOR_VERSION = 4;
 const movementKey = value => value.normalize("NFKC").toLowerCase().replace(/[^\p{L}\p{N}]+/gu, " ").trim();
@@ -1317,11 +1319,25 @@ function compile(input) {
   if (!isRenderMode(input.render_mode)) {
     return { status: 400, body: { ok: false, errors: [error("invalid_render_mode", "render_mode", "render_mode must be normal or diagnostic.")] } };
   }
+  // Count-free map scope is explicitly marked. Old unmarked plan-1 requests
+  // remain byte-identical in normalization/rendering and signed semantics.
+  const marked = isRecord(input.canonical_payload) && Object.hasOwn(input.canonical_payload, "map_capacity_contract");
+  if(marked && input.canonical_payload.map_capacity_contract!==MAP_CAPACITY_CONTRACT)
+    return {status:422,body:{ok:false,errors:[error("unknown_map_capacity_contract","map_capacity_contract","Unknown map dramatic-scope contract.")]}};
+  const rawMapUnits=Array.isArray(input.canonical_payload?.acts)?input.canonical_payload.acts.flatMap(x=>Array.isArray(x?.installments)?x.installments:[]):Array.isArray(input.canonical_payload?.installments)?input.canonical_payload.installments:[];
+  if(rawMapUnits.some(x=>x?.route_capacity_receipt?.version!==(marked?2:1)&&[1,2].includes(x?.route_capacity_receipt?.version)))return {status:422,body:{ok:false,errors:[error("map_capacity_receipt_contract_mismatch","canonical_payload","Capacity receipt version must match the map dramatic-scope contract.")]}};
+  if(marked){
+    const downstream = new Set(["chapter_count","expected_chapters","chapter_allocations","chapter_length","chapter_word_count","target_chapters","chapter_plan","chapters","spine_event_count","expected_spine_events","beats","micro_beats"]);
+    const scan=(v,path="canonical_payload")=>{if(!v||typeof v!=="object")return null;for(const [k,x] of Object.entries(v)){const p=path+"."+k;if(downstream.has(k))return p;const d=scan(x,p);if(d)return d;}return null;};
+    const forbidden=scan(input.canonical_payload);
+    if(forbidden)return {status:422,body:{ok:false,errors:[error("map_downstream_scope_forbidden",forbidden,"Map-level artifacts cannot set downstream structural counts or plans.")]}};
+  }
   const parsed = plan.parse(input.canonical_payload);
   if (!parsed.value || parsed.errors.length > 0) {
     return { status: 422, body: { ok: false, errors: parsed.errors } };
   }
   const normalized = plan.normalize(parsed.value);
+  if(marked)normalized.map_capacity_contract=MAP_CAPACITY_CONTRACT;
   const validationErrors = plan.validate(normalized);
   if (validationErrors.length > 0) {
     return { status: 422, body: { ok: false, errors: validationErrors } };
@@ -1335,7 +1351,7 @@ function compile(input) {
       output_plan_version: plan.version,
       normalized_payload: normalized,
       rendered_markdown: rendered,
-      receipt: { ...plan.buildReceipt(normalized, input.render_mode), compiler_version: COMPILER_VERSION }
+      receipt: { ...plan.buildReceipt(normalized, input.render_mode), ...(marked?{map_capacity_contract:MAP_CAPACITY_CONTRACT,chapter_count_authority:"downstream_only"}:{}), compiler_version: COMPILER_VERSION }
     }
   };
 }
@@ -1363,6 +1379,7 @@ var index_default = {
         validator_version: MAP_VALIDATOR_VERSION,
         movement_contract: MOVEMENT_CONTRACT,
         chapter_count_supported: true,
+        map_capacity_contract_supported: MAP_CAPACITY_CONTRACT,
         movement_group_contract_supported: MOVEMENT_GROUP_CONTRACT
       });
     }
